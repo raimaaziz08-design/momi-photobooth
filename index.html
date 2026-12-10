@@ -598,8 +598,8 @@ async function loadModels(){
     const pm=T.poseModel;
     [seg,pose,face]=await Promise.all([
       make(mp.ImageSegmenter,'image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite',{outputConfidenceMasks:true,outputCategoryMask:false}),
-      make(mp.PoseLandmarker,'pose_landmarker/pose_landmarker_'+pm+'/float16/latest/pose_landmarker_'+pm+'.task',{numPoses:MAXP,outputSegmentationMasks:true,minPoseDetectionConfidence:0.4,minPosePresenceConfidence:0.4,minTrackingConfidence:0.5}),
-      make(mp.FaceDetector,'face_detector/blaze_face_short_range/float16/latest/blaze_face_short_range.tflite',{runningMode:'IMAGE',minDetectionConfidence:0.5})]);
+      make(mp.PoseLandmarker,'pose_landmarker/pose_landmarker_'+pm+'/float16/latest/pose_landmarker_'+pm+'.task',{numPoses:MAXP,outputSegmentationMasks:true,minPoseDetectionConfidence:0.3,minPosePresenceConfidence:0.3,minTrackingConfidence:0.4}),
+      make(mp.FaceDetector,'face_detector/blaze_face_short_range/float16/latest/blaze_face_short_range.tflite',{runningMode:'IMAGE',minDetectionConfidence:0.4,minSuppressionThreshold:0.3})]);
     if(!seg&&!pose)throw new Error('no model');
     engineName=[seg&&'Segmenter',face&&'Faces',pose&&'Pose'].filter(Boolean).join(' + ')+(seg?'':' (softer edges)');loadStep='ready';
   }catch(e){demo=true;$('demoChk').checked=true;engineName='could not load, demo mode on';loadStep='ready';toast('Body tracking could not load, so the booth switched to demo mode.')}
@@ -626,7 +626,7 @@ const F32=n=>new Float32Array(n);
 const lum=F32(N),lumS=F32(M),fine=F32(M),fineAcc=F32(M);   /* fine = "is this pixel a person?" on the small grid */
 const all=F32(N),person=[F32(N),F32(N),F32(N)];            /* full-size results: everyone, and each person left to right */
 const base=F32(N*3),tmpN=F32(N),tmpN2=F32(N),tmpM=F32(M),gI=F32(M),gP=F32(M),gII=F32(M),gIP=F32(M),gA=F32(M),gB=F32(M);
-const det=[];for(let i=0;i<MAXP+3;i++)det.push({m:F32(M),x:0,y:0,area:0});let nDet=0;
+const det=[];for(let i=0;i<MAXP+3;i++)det.push({m:F32(M),x:0,y:0,area:0,fx:-1,fy:-1});let nDet=0;
 const label=new Int32Array(M),stack=new Int32Array(M),owner=new Int8Array(M);
 const TILE=256,tile=document.createElement('canvas');tile.width=tile.height=TILE;const tileX=tile.getContext('2d');
 let count=0,tracks=[],people=[],nextId=1,fineArea=0;
@@ -656,7 +656,7 @@ function demoFrame(t){
   if(mode==='group')ppl.push({x:W*0.64+Math.sin(t*0.45+2)*60,y:H*0.72},{x:W*0.28+Math.cos(t*0.5)*40,y:H*0.74});
   nDet=0;fine.fill(0);
   for(const p of ppl){smallX.clearRect(0,0,SW,SH);smallX.fillStyle='#000';figure(smallX,p.x/2,p.y/2,0.525);
-    const d=smallX.getImageData(0,0,SW,SH).data,dt=det[nDet++],m=dt.m;for(let j=0;j<M;j++){m[j]=d[j*4+3]/255;if(m[j]>fine[j])fine[j]=m[j]}centroid(dt)}
+    const d=smallX.getImageData(0,0,SW,SH).data,dt=det[nDet++],m=dt.m;dt.fx=-1;for(let j=0;j<M;j++){m[j]=d[j*4+3]/255;if(m[j]>fine[j])fine[j]=m[j]}centroid(dt)}
   for(let i=0;i<N;i++){const y=(i/W)|0,x=i-y*W;lum[i]=0.55+0.3*Math.sin(x*0.03)*Math.cos(y*0.025)}
   shrinkLum();return true;
 }
@@ -675,8 +675,9 @@ function camFrame(){
       if(m){resample(m.getAsFloat32Array(),m.width,m.height,fine,SW,SH);for(let i=0;i<M;i++)fine[i]=1-fine[i]}
       if(r.close)r.close()}
     const split=mode==='group'||!seg;   /* finding separate people only matters in "All at once" */
-    if(pose&&split){const r=pose.detectForVideo(small,ts),ms=r.segmentationMasks||[];
-      for(const m of ms){if(nDet>=MAXP)break;const dt=det[nDet];resample(m.getAsFloat32Array(),m.width,m.height,dt.m,SW,SH);centroid(dt);if(dt.area>0.004)nDet++}
+    /* in "All at once" the pose model gets the full-size frame: on the half-size one it loses people at the edges and merges people standing close */
+    if(pose&&split){const r=pose.detectForVideo(mode==='group'?proc:small,ts),ms=r.segmentationMasks||[];
+      for(const m of ms){if(nDet>=MAXP)break;const dt=det[nDet];resample(m.getAsFloat32Array(),m.width,m.height,dt.m,SW,SH);dt.fx=-1;centroid(dt);if(dt.area>0.004)nDet++}
       if(r.close)r.close();else ms.forEach(m=>m.close&&m.close())}
     if(face&&split)faces();
     if(!seg){fine.fill(0);for(let k=0;k<nDet;k++){const m=det[k].m;for(let i=0;i<M;i++)if(m[i]>fine[i])fine[i]=m[i]}}
@@ -686,17 +687,28 @@ function camFrame(){
 
 /* ---------- faces: the most reliable way to count people standing side by side ----------
    The face model looks at a small square, so the frame is checked in three overlapping squares to catch faces further back. */
-const faceBoxes=[];
+const faceBoxes=[],farBoxes=[];let faceTick=0;
+/* run the face model on one square of the frame (sx, sy, size in full-size pixels) and add what it finds */
+function faceTile(sx,sy,sz,out){
+  tileX.fillStyle='#000';tileX.fillRect(0,0,TILE,TILE);   /* clear first: on an upright phone the camera fills only the middle, and the last square's face would show through */
+  tileX.drawImage(proc,sx,sy,sz,sz,0,0,TILE,TILE);
+  const r=face.detect(tile),k=sz/TILE;
+  for(const d of r.detections||[]){const b=d.boundingBox;if(!b)continue;
+    out.push({x:(sx+(b.originX+b.width/2)*k)/2,y:(sy+(b.originY+b.height/2)*k)/2,w:b.width*k/2,h:b.height*k/2,s:d.categories&&d.categories[0]?d.categories[0].score:1})}
+}
+function addFace(f){
+  const dup=faceBoxes.find(o=>Math.abs(o.x-f.x)<Math.max(o.w,f.w)*0.6&&Math.abs(o.y-f.y)<Math.max(o.h,f.h)*0.6);
+  if(!dup)faceBoxes.push(f);else if(f.s>dup.s)Object.assign(dup,f)}
 function faces(){
   faceBoxes.length=0;
-  for(const sx of[0,(W-H)/2,W-H]){
-    tileX.fillStyle='#000';tileX.fillRect(0,0,TILE,TILE);   /* clear first: on an upright phone the camera fills only the middle, and the last square's face would show through */
-    tileX.drawImage(proc,sx,0,H,H,0,0,TILE,TILE);
-    const r=face.detect(tile),k=H/TILE/2;
-    for(const d of r.detections||[]){const b=d.boundingBox;if(!b)continue;
-      const f={x:(sx+(b.originX+b.width/2)*H/TILE)/2,y:(b.originY+b.height/2)*k,w:b.width*k,h:b.height*k,s:d.categories&&d.categories[0]?d.categories[0].score:1};
-      const dup=faceBoxes.find(o=>Math.abs(o.x-f.x)<o.w*0.6&&Math.abs(o.y-f.y)<o.h*0.6);
-      if(!dup)faceBoxes.push(f);else if(f.s>dup.s)Object.assign(dup,f)}}
+  const found=[];
+  /* three big overlapping squares catch people near the camera */
+  for(const sx of[0,(W-H)/2,W-H])faceTile(sx,0,H,found);
+  /* a finer pass of half-height squares catches people standing further back; it runs every other frame to keep things fast */
+  if(mode==='group'&&(faceTick++&1)===0){farBoxes.length=0;const s=H/2,xs=[];for(let sx=0;sx<W-s;sx+=s*0.75)xs.push(sx);xs.push(W-s);
+    for(const sy of[0,s*0.6])for(const sx of xs)faceTile(sx,sy,s,farBoxes)}
+  for(const f of found)addFace(f);
+  if(mode==='group')for(const f of farBoxes)addFace({...f});
   /* a face inside a pose joins that person; a pose holding several faces is really several people, so the faces take over */
   const nPose=nDet,host=faceBoxes.map(f=>{const fi=Math.min(SH-1,Math.max(0,f.y|0))*SW+Math.min(SW-1,Math.max(0,f.x|0));for(let k=0;k<nPose;k++)if(det[k].m[fi]>0.5)return k;return -1});
   const drop=new Set(host.filter((h,i)=>h>=0&&host.indexOf(h)!==i));
@@ -704,12 +716,17 @@ function faces(){
     const h=host[i],own=h>=0&&!drop.has(h);
     if(!own&&nDet>=det.length)return;
     const d=own?det[h]:det[nDet++],m=d.m;if(!own)m.fill(0);
+    d.fx=f.x;d.fy=f.y;   /* the face is the person's anchor: it stays put far better than the body outline */
     const top=f.y-f.h*0.8,neck=f.y+f.h*0.6,chest=f.y+f.h*2.6;
     for(let y=Math.max(0,top|0);y<SH;y++)for(let x=Math.max(0,(f.x-f.w*1.8)|0);x<Math.min(SW,f.x+f.w*1.8);x++){
       const dx=Math.abs(x-f.x),i=y*SW+x;
       const core=(y<neck&&dx<f.w*0.6)||(y<chest&&dx<f.w*0.45);   /* face and the middle of the chest */
       const v=core?1:dx<f.w*1.6?0.6:0;if(v>m[i])m[i]=v}
     centroid(d)});
+  /* a body with no face that mostly sits on top of someone who has a face is the same person seen twice: drop it */
+  for(let k=0;k<nPose;k++){if(drop.has(k)||det[k].fx>=0)continue;let a=0,o=0;const m=det[k].m;
+    for(let i=0;i<M;i+=3){if(m[i]<=0.5)continue;a++;for(let j=0;j<nDet;j++)if(j!==k&&det[j].fx>=0&&det[j].m[i]>0.5){o++;break}}
+    if(a&&o>a*0.5)drop.add(k)}
   if(drop.size){let w=0;for(let k=0;k<nDet;k++)if(!(k<nPose&&drop.has(k))){const t=det[w];det[w]=det[k];det[k]=t;w++}nDet=w}
 }
 
@@ -725,21 +742,28 @@ function orphans(){
       if(x<SW-1&&!label[i+1]&&fineAcc[i+1]>=0.5){label[i+1]=id;stack[sp++]=i+1}
       if(i>=SW&&!label[i-SW]&&fineAcc[i-SW]>=0.5){label[i-SW]=id;stack[sp++]=i-SW}
       if(i<M-SW&&!label[i+SW]&&fineAcc[i+SW]>=0.5){label[i+SW]=id;stack[sp++]=i+SW}}
-    if(area>=minA&&cov<area*0.25&&nDet<det.length){const dt=det[nDet++];for(let i=0;i<M;i++)dt.m[i]=label[i]===id?1:0;centroid(dt)}}
+    if(area>=minA&&cov<area*0.25&&nDet<det.length){const dt=det[nDet++];dt.fx=-1;for(let i=0;i<M;i++)dt.m[i]=label[i]===id?1:0;centroid(dt)}}
 }
 
 /* ---------- keep each person's identity from frame to frame ---------- */
 const HOLD=8,CONFIRM=3;
 function trackPeople(){
   const pairs=[];
-  for(const t of tracks)for(let j=0;j<nDet;j++){const d=det[j],c=Math.abs(t.x-d.x)+0.5*Math.abs(t.y-d.y);if(c<SW*0.3)pairs.push([c,t,j])}
+  /* match by face when both sides have one (faces barely move between frames); otherwise by the middle of the body */
+  for(const t of tracks)for(let j=0;j<nDet;j++){const d=det[j],byFace=t.fx>=0&&d.fx>=0;
+    const c=byFace?Math.abs(t.fx-d.fx)+0.5*Math.abs(t.fy-d.fy):Math.abs(t.x-d.x)+0.5*Math.abs(t.y-d.y)+SW*0.02;
+    if(c<(byFace?SW*0.18:SW*0.25))pairs.push([c,t,j])}
   pairs.sort((a,b)=>a[0]-b[0]);const usedT=new Set(),usedD=new Set();
-  const adopt=(t,d)=>{t.m.set(d.m);t.x=t.age?t.x*0.4+d.x*0.6:d.x;t.y=t.age?t.y*0.4+d.y*0.6:d.y;t.area=d.area;t.age++;t.missed=0;if(t.age>=CONFIRM)t.on=true};
+  const adopt=(t,d)=>{t.m.set(d.m);t.x=t.age?t.x*0.4+d.x*0.6:d.x;t.y=t.age?t.y*0.4+d.y*0.6:d.y;
+    if(d.fx>=0){t.fx=t.fx>=0?t.fx*0.3+d.fx*0.7:d.fx;t.fy=t.fy>=0?t.fy*0.3+d.fy*0.7:d.fy;t.faceSeen=0}else if(++t.faceSeen>HOLD)t.fx=t.fy=-1;
+    t.area=d.area;t.age++;t.missed=0;if(t.age>=(d.fx>=0?2:CONFIRM))t.on=true};
   for(const [,t,j] of pairs){if(usedT.has(t)||usedD.has(j))continue;usedT.add(t);usedD.add(j);adopt(t,det[j])}
   for(const t of tracks)if(!usedT.has(t))t.missed++;
-  for(let j=0;j<nDet;j++)if(!usedD.has(j)){const t={id:nextId++,m:F32(M),own:F32(M),b:F32(M),age:0,missed:0,on:false,x:0,y:0,area:0};adopt(t,det[j]);tracks.push(t)}
+  for(let j=0;j<nDet;j++)if(!usedD.has(j)){const t={id:nextId++,m:F32(M),own:F32(M),b:F32(M),age:0,missed:0,on:false,x:0,y:0,area:0,fx:-1,fy:-1,faceSeen:0};adopt(t,det[j]);tracks.push(t)}
   tracks=tracks.filter(t=>t.missed<=HOLD);   /* a person who blinks out for a few frames keeps their layer */
-  people=tracks.filter(t=>t.on).sort((a,b)=>b.area-a.area).slice(0,MAXP).sort((a,b)=>a.x-b.x);
+  /* keep the most certain people: a face and a steady history count for more than a big blob */
+  const score=t=>t.area+(t.fx>=0?0.08:0)+Math.min(t.age,30)*0.002;
+  people=tracks.filter(t=>t.on).sort((a,b)=>score(b)-score(a)).slice(0,MAXP).sort((a,b)=>a.x-b.x);
 }
 
 /* ---------- give every outline pixel to one person ----------
@@ -755,8 +779,10 @@ function ownership(){
       if(x<SW-1&&owner[i+1]<0&&fineAcc[i+1]>=IN){owner[i+1]=o;stack[qt++]=i+1}
       if(i>=SW&&owner[i-SW]<0&&fineAcc[i-SW]>=IN){owner[i-SW]=o;stack[qt++]=i-SW}
       if(i<M-SW&&owner[i+SW]<0&&fineAcc[i+SW]>=IN){owner[i+SW]=o;stack[qt++]=i+SW}}
-    const near=new Uint8Array(SW);for(let x=0;x<SW;x++){let best=0;for(let p=1;p<k;p++)if(Math.abs(people[p].x-x)<Math.abs(people[best].x-x))best=p;near[x]=best}
-    for(let i=0;i<M;i++){const o=owner[i]<0?near[i%SW]:owner[i];for(let p=0;p<k;p++)people[p].b[i]=p===o?1:0}
+    /* anything the growth could not reach goes to the nearest person, measured from their face (or body middle), not just left to right */
+    const ax=people.map(t=>t.fx>=0?t.fx:t.x),ay=people.map(t=>t.fx>=0?t.fy:t.y);
+    for(let i=0;i<M;i++){let o=owner[i];if(o<0){const x=i%SW,y=(i/SW)|0;let bd=1e9;o=0;for(let p=0;p<k;p++){const dd=Math.abs(ax[p]-x)+0.35*Math.abs(ay[p]-y);if(dd<bd){bd=dd;o=p}}}
+      for(let p=0;p<k;p++)people[p].b[i]=p===o?1:0}
     for(const t of people)box(t.b,SW,SH,1,tmpM);
   }
   for(const t of people)follow(t.own,t.b,M);
