@@ -144,7 +144,8 @@ input[type=range].rng{-webkit-appearance:none;appearance:none;width:100%;height:
 #slot::after{content:"";position:absolute;left:24px;right:24px;top:15px;height:5px;border-radius:3px;background:#000;box-shadow:0 1px 0 #3a3a3a}
 #chute{left:30px;top:87px;width:900px;height:745px;overflow:hidden;z-index:4}
 #prev{position:absolute;left:80px;top:13px;width:740px;height:690px;box-shadow:0 14px 28px rgba(0,0,0,.18)}   /* the print's own shape: 1500 × 1400 (phones 1200 × 1500) */
-#prev canvas{width:100%;height:100%;display:block}
+#prev canvas,#prev img{width:100%;height:100%;display:block}
+#printDev{position:absolute;inset:0;opacity:0;pointer-events:none}   /* a washed-out grey copy that fades away while the print develops */
 #prev #replay{display:none}   /* drawn off screen: only Save video uses the layer replay */
 #s-preview.landed #chute{overflow:visible}
 #s-preview.landed #slot{opacity:0}
@@ -326,7 +327,7 @@ button:enabled:focus-visible{outline:4px solid var(--aqua);outline-offset:3px}
   <!-- 09 Preview: the print comes out of the booth -->
   <section class="scr" id="s-preview">
     <div class="abs" id="slot" aria-hidden="true"></div>
-    <div class="abs" id="chute"><div class="frame" id="prev"><canvas id="printView" width="1500" height="1400" role="img" aria-label="Your finished print"></canvas><canvas id="replay" width="1020" height="800"></canvas></div></div>
+    <div class="abs" id="chute"><div class="frame" id="prev"><img id="printView" alt="Your finished print"><img id="printDev" alt="" aria-hidden="true"><canvas id="replay" width="1020" height="800"></canvas></div></div>
     <h2 class="abs tag d y" style="left:965px;top:100px;font-size:76px" id="printing">Printing…</h2>
     <div id="looking">
       <h2 class="abs tag d r" style="left:965px;top:100px;font-size:84px">Looking</h2>
@@ -543,8 +544,7 @@ function updateFrame(){
   /* phones get the original tall print (1200 × 1500); laptops the wide one */
   if(portrait){PRINT_W=1200;PRINT_H=1500;PRINT_PHOTO={x:116,y:60,w:967,h:1209}}
   else{PRINT_W=1500;PRINT_H=1400;PRINT_PHOTO={x:60,y:60,w:1380,h:1082}}
-  const ed=$('ed'),rp=$('replay'),pv=$('printView');
-  if(pv.width!==PRINT_W||pv.height!==PRINT_H){pv.width=PRINT_W;pv.height=PRINT_H;if(frameReady&&printCanvas)showPrint()}
+  const ed=$('ed'),rp=$('replay');
   ed.width=portrait?720:1148;ed.height=900;ES=ed.width/CW;
   rp.width=portrait?800:1020;rp.height=portrait?1000:800;
   if(frameReady&&screen==='stickers'&&comp)drawEditor()}
@@ -1164,11 +1164,17 @@ async function makePrint(){
     let size=portrait?34:42,lines;
     for(;size>=16;size-=2){x.font='700 '+size+'px "Plus Jakarta Sans", sans-serif';lines=wrap('“'+cap+'”',bw);if(lines.length*size*1.2<=bh)break}
     lines.forEach((t,i)=>x.fillText(t,bx,by+i*size*1.2));x.textBaseline='alphabetic'}}
-  px0.drawImage(pt,0,0);printTop=pt;printCanvas=p;showPrint();printURL=p.toDataURL('image/png');
+  px0.drawImage(pt,0,0);printTop=pt;printCanvas=p;printURL=p.toDataURL('image/png');showPrint();
   printBlob=await new Promise(r=>p.toBlob(r,'image/png'));videoBlob=null;$('dlVideo').textContent='Save video';   /* ready before the tap: phones only open the share sheet straight from a tap */
 }
 /* the preview shows the finished print itself: the same picture people download */
-function showPrint(){const v=$('printView');if(!printCanvas)return;if(v.width!==printCanvas.width||v.height!==printCanvas.height){v.width=printCanvas.width;v.height=printCanvas.height}v.getContext('2d').drawImage(printCanvas,0,0)}
+/* The preview is a plain <img> of the print, not a canvas: iPhone Safari draws a canvas with an animated CSS filter
+   with red and blue swapped and stripes across it. The "developing" look is a grey copy on top that fades out (opacity only). */
+function showPrint(){if(printURL)$('printView').src=printURL}
+function developCopy(){const c=printCanvas,w=600,h=Math.round(w*c.height/c.width),d=document.createElement('canvas');d.width=w;d.height=h;
+  const x=d.getContext('2d');x.drawImage(c,0,0,w,h);const id=x.getImageData(0,0,w,h),a=id.data;
+  for(let i=0;i<a.length;i+=4){const g=0.3*a[i]+0.59*a[i+1]+0.11*a[i+2],v=255-(255-g)*0.42;a[i]=a[i+1]=a[i+2]=v}   /* grey, faded and low contrast */
+  x.putImageData(id,0,0);return d.toDataURL('image/jpeg',0.85)}
 function save(url,name){const a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove()}
 /* Phones ignore download links for pictures made on the page, so there the file goes to the share sheet
    ("Save Image" puts it in Photos, "Save to Files" works too). Laptops get a normal download. */
@@ -1223,8 +1229,8 @@ function startReplay(){
   playSound('reveal');
   const feedTime = (soundBuffers.get('reveal')?.duration || 5.04) * 1000;
   const still=matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const sec=$('s-preview'),pr=$('prev'),c=$('replay'),pv=$('printView');
-  clearTimeout(landT);pr.getAnimations().forEach(a=>a.cancel());pv.getAnimations().forEach(a=>a.cancel());
+  const sec=$('s-preview'),pr=$('prev'),c=$('replay'),dev=$('printDev');
+  clearTimeout(landT);pr.getAnimations().forEach(a=>a.cancel());dev.getAnimations().forEach(a=>a.cancel());dev.style.opacity=0;
   sec.classList.remove('landed');sec.classList.toggle('feeding',!still);
   if(!still){
     /* like a real booth: the motor pushes the print out of the slot in short jerks while the picture develops, then it drops */
@@ -1234,7 +1240,7 @@ function startReplay(){
       kf.push({transform:'translateY('+to.toFixed(2)+'%) rotate('+(i%2?.35:-.35)+'deg)',offset:+(st+d*.6).toFixed(4)})}
     kf.push({transform:'translateY(0%) rotate(0deg)',offset:1});
     pr.animate(kf,{duration:feedTime});
-    pv.animate([{filter:'saturate(0) brightness(1.45) contrast(.55) blur(1.5px)'},{filter:'saturate(.5) brightness(1.15) contrast(.85) blur(.4px)',offset:.55},{filter:'none'}],{duration:feedTime+2200,easing:'ease-out'});
+    if(printCanvas){dev.src=developCopy();dev.animate([{opacity:1},{opacity:.5,offset:.55},{opacity:0}],{duration:feedTime+2200,easing:'ease-out'})}
     landT=setTimeout(()=>{sec.classList.remove('feeding');sec.classList.add('landed');
       pr.animate([{transform:'translateY(0) rotate(0deg)'},{transform:'translateY(14px) rotate(-1.6deg)',offset:.4},{transform:'translateY(-3px) rotate(.4deg)',offset:.75},{transform:'translateY(0) rotate(0deg)'}],{duration:700,easing:'ease-out'})},feedTime);
   }else sec.classList.add('landed');
