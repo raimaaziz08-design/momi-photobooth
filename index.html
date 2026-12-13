@@ -371,9 +371,7 @@ const CONFIG={
   countdown:3,
   tracking:{threshold:0.5,softness:1,smoothing:0.6,edgeSnap:0.5,
     poseModel:'full',   /* 'lite' (fastest), 'full' or 'heavy' (most accurate) */
-    delegate:'GPU',     /* 'GPU' or 'CPU': try CPU if tracking is glitchy on a machine */
-    matting:'rvm',      /* 'rvm' = smooth body and hair edges (Robust Video Matting), 'off' = the lighter MediaPipe outline */
-    mattingMaxMs:150},  /* if the matting model takes longer than this per frame on a device, the booth switches back to the lighter outline */
+    delegate:'GPU'},    /* 'GPU' or 'CPU': try CPU if tracking is glitchy on a machine */
   /* Your own sticker files (black artwork on a transparent background, SVG or PNG), placed in a "stickers" folder next to this file */
   stickerFiles:[],
   useBuiltInStickers:true,
@@ -593,7 +591,6 @@ async function startCam(){
 }
 async function loadModels(){
   if(modelsTried)return;modelsTried=true;engineName='loading…';
-  loadRVM();   /* loads alongside, so the booth is ready as soon as MediaPipe is */
   try{
     const mp=await import(MP);const files=await mp.FilesetResolver.forVisionTasks(MP+'/wasm');
     const order=T.delegate==='CPU'?['CPU','GPU']:['GPU','CPU'];
@@ -601,78 +598,11 @@ async function loadModels(){
     const pm=T.poseModel;
     [seg,pose,face]=await Promise.all([
       make(mp.ImageSegmenter,'image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite',{outputConfidenceMasks:true,outputCategoryMask:false}),
-      make(mp.PoseLandmarker,'pose_landmarker/pose_landmarker_'+pm+'/float16/latest/pose_landmarker_'+pm+'.task',{numPoses:MAXP,outputSegmentationMasks:true,minPoseDetectionConfidence:0.3,minPosePresenceConfidence:0.3,minTrackingConfidence:0.4}),
-      make(mp.FaceDetector,'face_detector/blaze_face_short_range/float16/latest/blaze_face_short_range.tflite',{runningMode:'IMAGE',minDetectionConfidence:0.5,minSuppressionThreshold:0.3})]);
+      make(mp.PoseLandmarker,'pose_landmarker/pose_landmarker_'+pm+'/float16/latest/pose_landmarker_'+pm+'.task',{numPoses:MAXP,outputSegmentationMasks:true,minPoseDetectionConfidence:0.4,minPosePresenceConfidence:0.4,minTrackingConfidence:0.5}),
+      make(mp.FaceDetector,'face_detector/blaze_face_short_range/float16/latest/blaze_face_short_range.tflite',{runningMode:'IMAGE',minDetectionConfidence:0.5})]);
     if(!seg&&!pose)throw new Error('no model');
     engineName=[seg&&'Segmenter',face&&'Faces',pose&&'Pose'].filter(Boolean).join(' + ')+(seg?'':' (softer edges)');loadStep='ready';
   }catch(e){demo=true;$('demoChk').checked=true;engineName='could not load, demo mode on';loadStep='ready';toast('Body tracking could not load, so the booth switched to demo mode.')}
-}
-
-/* ---------- Robust Video Matting: smooth, steady edges for the body and hair ----------
-   It decides "person or not" for every pixel, with soft see-through edges on hair, and it remembers the last frames so
-   edges don't shimmer. Who is who still comes from the faces and skeletons. It runs in the background on the graphics chip
-   (WebGPU) or the processor (WebAssembly). If it can't load, or can't keep up on this device, the booth quietly keeps
-   using the lighter MediaPipe outline. Model: Robust Video Matting by Peter Lin et al., GPL-3.0. */
-const ORT='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
-const RW=512,RH=288,RP=RW*RH;   /* matting input size: both sides divide evenly so the model's pooling layers line up (see models/README) */
-let rvm=null,rvmBusy=false,rvmOff=false,rvmRuns=0,rvmMs=0,rvmEP='',rvmSent=0;const rvmLast=[];
-const rvmCv=document.createElement('canvas');rvmCv.width=RW;rvmCv.height=RH;const rvmX=rvmCv.getContext('2d',{willReadFrequently:true});
-const rvmA=new Float32Array(RP);
-let rvmS=null,allR=null,allSeg=null;   /* the matte on the small grid and at full size, and the segmenter's full-size outline (made once the sizes are known) */
-const rvmOn=()=>rvm&&!rvmOff&&rvmRuns>0;
-/* The matting runs in its own background thread (a Web Worker), so it never waits for the booth and the booth never waits for it. */
-const RVM_WORKER=`let ort=null,s=null,st=null,dr=null,bytes=null;
-function reset(){const z=()=>new ort.Tensor('float32',new Float32Array([0]),[1,1,1,1]);st=[z(),z(),z(),z()]}
-/* the model is stored in parts (GitHub's web upload limit); fetch them all and join them back into the one file */
-async function load(urls){const bufs=await Promise.all(urls.map(u=>fetch(u).then(r=>{if(!r.ok)throw new Error(u);return r.arrayBuffer()})));
-  const out=new Uint8Array(bufs.reduce((n,b)=>n+b.byteLength,0));let o=0;for(const b of bufs){out.set(new Uint8Array(b),o);o+=b.byteLength}return out}
-onmessage=async e=>{const m=e.data;
-  if(m.type==='init'){
-    try{ort=ort||await import(m.ort+'ort.webgpu.min.mjs');ort.env.wasm.wasmPaths=m.ort;ort.env.logLevel='error';
-      bytes=bytes||await load(m.parts);
-      s=null;let ep='';for(const p of m.eps){try{s=await ort.InferenceSession.create(bytes,{executionProviders:[p],graphOptimizationLevel:'all'});ep=p;break}catch(err){}}
-      if(!s){postMessage({type:'fail'});return}
-      dr=new ort.Tensor('float32',new Float32Array([0.5]),[1]);reset();postMessage({type:'ready',ep});
-    }catch(err){postMessage({type:'fail'})}
-  }else if(m.type==='run'){
-    const P=m.w*m.h,d=m.rgba,src=new Float32Array(3*P);
-    for(let i=0;i<P;i++){const j=i*4;src[i]=d[j]/255;src[i+P]=d[j+1]/255;src[i+2*P]=d[j+2]/255}
-    try{const t0=performance.now();
-      const o=await s.run({src:new ort.Tensor('float32',src,[1,3,m.h,m.w]),r1i:st[0],r2i:st[1],r3i:st[2],r4i:st[3],downsample_ratio:dr});
-      st=[o.r1o,o.r2o,o.r3o,o.r4o];const a=new Float32Array(o.pha.data);
-      postMessage({type:'alpha',a,ms:performance.now()-t0},[a.buffer]);
-    }catch(err){postMessage({type:'error',msg:String(err)})}
-  }else if(m.type==='reset'&&ort)reset();
-};`;
-let rvmWorker=null;
-function rvmInit(eps){rvmWorker.postMessage({type:'init',ort:ORT,eps,
-  parts:['models/rvm_mobilenetv3_fp32.onnx.part1','models/rvm_mobilenetv3_fp32.onnx.part2'].map(p=>new URL(p,location.href).href)})}
-function loadRVM(){
-  if(T.matting!=='rvm'||typeof Worker==='undefined')return;
-  try{
-    rvmWorker=new Worker(URL.createObjectURL(new Blob([RVM_WORKER],{type:'text/javascript'})),{type:'module'});
-    rvmWorker.onmessage=e=>{const m=e.data;
-      if(m.type==='ready'){rvm=true;rvmEP=m.ep}
-      else if(m.type==='fail'){rvmOff=true}
-      else if(m.type==='alpha'){rvmA.set(m.a);rvmRuns++;rvmBusy=false;
-        /* time the model itself takes in its thread. The first runs include warm-up, so the check waits for 20 runs, then looks at the
-           typical (middle) time of the last 10, so one slow moment can't switch it off */
-        rvmLast.push(m.ms);if(rvmLast.length>10)rvmLast.shift();rvmMs=rvmLast.slice().sort((a,b)=>a-b)[rvmLast.length>>1];
-        if(rvmRuns>=20&&rvmMs>T.mattingMaxMs){rvmOff=true;engineName=engineName.replace(/ \+ Matting.*/,'')+' (matting too slow here, using lighter edges)'}
-        else if(!/Matting/.test(engineName))engineName+=' + Matting ('+(rvmEP==='webgpu'?'GPU':'CPU')+')'}
-      else if(m.type==='error'){rvmBusy=false;console.warn('Matting run failed on '+rvmEP,m.msg);
-        /* the graphics chip couldn't run it: try once on the processor before giving up */
-        if(rvmEP==='webgpu'&&!rvmRuns){rvm=null;rvmEP='';rvmInit(['wasm'])}else rvmOff=true}};
-    rvmWorker.onerror=()=>{rvmOff=true};
-    rvmInit(('gpu' in navigator)?['webgpu','wasm']:['wasm']);
-  }catch(e){rvmOff=true}
-}
-/* send the newest frame to the matting thread if it has finished the last one; the result is used as soon as it arrives */
-function runRVM(){
-  if(!rvm||rvmOff||rvmBusy)return;
-  rvmBusy=true;rvmSent=performance.now();
-  rvmX.drawImage(proc,0,0,RW,RH);const d=rvmX.getImageData(0,0,RW,RH).data;
-  rvmWorker.postMessage({type:'run',rgba:d,w:RW,h:RH},[d.buffer]);
 }
 addEventListener('keydown',e=>{
   if(e.target&&e.target.closest&&e.target.closest('input[type=text],textarea'))return;   /* typing a caption */
@@ -696,7 +626,7 @@ const F32=n=>new Float32Array(n);
 const lum=F32(N),lumS=F32(M),fine=F32(M),fineAcc=F32(M);   /* fine = "is this pixel a person?" on the small grid */
 const all=F32(N),person=[F32(N),F32(N),F32(N)];            /* full-size results: everyone, and each person left to right */
 const base=F32(N*3),tmpN=F32(N),tmpN2=F32(N),tmpM=F32(M),gI=F32(M),gP=F32(M),gII=F32(M),gIP=F32(M),gA=F32(M),gB=F32(M);
-const det=[];for(let i=0;i<MAXP+3;i++)det.push({m:F32(M),x:0,y:0,area:0,fx:-1,fy:-1});let nDet=0;
+const det=[];for(let i=0;i<MAXP+3;i++)det.push({m:F32(M),x:0,y:0,area:0});let nDet=0;
 const label=new Int32Array(M),stack=new Int32Array(M),owner=new Int8Array(M);
 const TILE=256,tile=document.createElement('canvas');tile.width=tile.height=TILE;const tileX=tile.getContext('2d');
 let count=0,tracks=[],people=[],nextId=1,fineArea=0;
@@ -705,15 +635,10 @@ let count=0,tracks=[],people=[],nextId=1,fineArea=0;
 function box(a,w,h,r,t){if(r<1)return;const d=2*r+1;
   for(let y=0;y<h;y++){const o=y*w;let s=0;for(let k=-r;k<=r;k++)s+=a[o+Math.min(w-1,Math.max(0,k))];for(let x=0;x<w;x++){t[o+x]=s/d;s+=a[o+Math.min(w-1,x+r+1)]-a[o+Math.max(0,x-r)]}}
   for(let x=0;x<w;x++){let s=0;for(let k=-r;k<=r;k++)s+=t[Math.min(h-1,Math.max(0,k))*w+x];for(let y=0;y<h;y++){a[y*w+x]=s/d;s+=t[Math.min(h-1,y+r+1)*w+x]-t[Math.max(0,y-r)*w+x]}}}
-/* smooth resize of a mask; the per-column lookup is worked out once per pair of sizes, since the sizes never change */
-const rsCache=new Map();
-function resample(a,aw,ah,dst,dw,dh){const fx=aw/dw,fy=ah/dh,key=aw+'x'+dw;
-  let c=rsCache.get(key);if(!c){c={x0:new Int32Array(dw),x1:new Int32Array(dw),wx:new Float32Array(dw)};
-    for(let x=0;x<dw;x++){const sx=Math.max(0,(x+0.5)*fx-0.5),x0=sx|0;c.x0[x]=x0;c.x1[x]=Math.min(aw-1,x0+1);c.wx[x]=sx-x0}rsCache.set(key,c)}
-  const X0=c.x0,X1=c.x1,WX=c.wx;
-  for(let y=0;y<dh;y++){const sy=Math.max(0,(y+0.5)*fy-0.5),y0=sy|0,y1=Math.min(ah-1,y0+1),wy=sy-y0,r0=y0*aw,r1=y1*aw,o=y*dw;
-    for(let x=0;x<dw;x++){const x0=X0[x],x1=X1[x],wx=WX[x],t=a[r0+x0]+(a[r0+x1]-a[r0+x0])*wx;
-      dst[o+x]=t+((a[r1+x0]+(a[r1+x1]-a[r1+x0])*wx)-t)*wy}}}
+function resample(a,aw,ah,dst,dw,dh){const fx=aw/dw,fy=ah/dh;
+  for(let y=0;y<dh;y++){const sy=Math.max(0,(y+0.5)*fy-0.5),y0=sy|0,y1=Math.min(ah-1,y0+1),wy=sy-y0,r0=y0*aw,r1=y1*aw;
+    for(let x=0;x<dw;x++){const sx=Math.max(0,(x+0.5)*fx-0.5),x0=sx|0,x1=Math.min(aw-1,x0+1),wx=sx-x0;
+      dst[y*dw+x]=(a[r0+x0]*(1-wx)+a[r0+x1]*wx)*(1-wy)+(a[r1+x0]*(1-wx)+a[r1+x1]*wx)*wy}}}
 const up=(a,dst)=>resample(a,SW,SH,dst,W,H);
 function shrinkLum(){for(let y=0;y<SH;y++)for(let x=0;x<SW;x++){const i=y*2*W+x*2;lumS[y*SW+x]=(lum[i]+lum[i+1]+lum[i+W]+lum[i+W+1])/4}}
 /* temporal smoothing that steadies small jitter but follows big moves at once, so there is no ghost trail */
@@ -731,7 +656,7 @@ function demoFrame(t){
   if(mode==='group')ppl.push({x:W*0.64+Math.sin(t*0.45+2)*60,y:H*0.72},{x:W*0.28+Math.cos(t*0.5)*40,y:H*0.74});
   nDet=0;fine.fill(0);
   for(const p of ppl){smallX.clearRect(0,0,SW,SH);smallX.fillStyle='#000';figure(smallX,p.x/2,p.y/2,0.525);
-    const d=smallX.getImageData(0,0,SW,SH).data,dt=det[nDet++],m=dt.m;dt.fx=-1;for(let j=0;j<M;j++){m[j]=d[j*4+3]/255;if(m[j]>fine[j])fine[j]=m[j]}centroid(dt)}
+    const d=smallX.getImageData(0,0,SW,SH).data,dt=det[nDet++],m=dt.m;for(let j=0;j<M;j++){m[j]=d[j*4+3]/255;if(m[j]>fine[j])fine[j]=m[j]}centroid(dt)}
   for(let i=0;i<N;i++){const y=(i/W)|0,x=i-y*W;lum[i]=0.55+0.3*Math.sin(x*0.03)*Math.cos(y*0.025)}
   shrinkLum();return true;
 }
@@ -739,10 +664,6 @@ function demoFrame(t){
 /* ---------- camera frames ---------- */
 let lastVT=-1,ts=0;
 function grab(){pc.clearRect(0,0,W,H);pc.save();pc.translate(W,0);pc.scale(-1,1);const vw=vid.videoWidth,vh=vid.videoHeight,s=Math.max((vw<vh?CW:W)/vw,H/vh);pc.drawImage(vid,(W-vw*s)/2,(H-vh*s)/2,vw*s,vh*s);pc.restore();return pc.getImageData(0,0,W,H).data}
-let rgbS=null;   /* the half-size frame in color, used to find the edges between people */
-const faceSkin=F32(M);let haveSkin=false;   /* how sure the segmenter is that each pixel is face skin */
-const poses=[];  /* body skeletons from the pose model, one per person it found */
-const segF=new Float32Array(SW*SH);let segTick=0;   /* the segmenter's last outline, kept between its runs */
 function camFrame(){
   if(vid.readyState<2||vid.currentTime===lastVT)return false;   /* no new camera frame yet, keep the last result */
   lastVT=vid.currentTime;
@@ -750,115 +671,52 @@ function camFrame(){
   shrinkLum();smallX.drawImage(proc,0,0,SW,SH);
   ts=Math.max(ts+1,performance.now());nDet=0;
   try{
-    /* once the matting is running well it does the outline job far better, so the old segmenter only runs every 4th frame
-       (every other one in "All at once", where people further back rely on it more) as a backup: to check faces and fill in
-       anyone the matte misses. Reading its results back is the slowest part of a frame. */
-    if(seg&&(!rvmOn()||(segTick++&(mode==='group'?1:3))===0)){const r=seg.segmentForVideo(small,ts),m=r.confidenceMasks&&r.confidenceMasks[0];   /* mask 0 = background */
-      if(m){resample(m.getAsFloat32Array(),m.width,m.height,segF,SW,SH);for(let i=0;i<M;i++)segF[i]=1-segF[i]}
-      segRan=true;const fs=r.confidenceMasks&&r.confidenceMasks[3];haveSkin=!!fs;   /* mask 3 = face skin */
-      if(fs&&mode==='group')resample(fs.getAsFloat32Array(),fs.width,fs.height,faceSkin,SW,SH);
+    if(seg){const r=seg.segmentForVideo(small,ts),m=r.confidenceMasks&&r.confidenceMasks[0];   /* mask 0 = background */
+      if(m){resample(m.getAsFloat32Array(),m.width,m.height,fine,SW,SH);for(let i=0;i<M;i++)fine[i]=1-fine[i]}
       if(r.close)r.close()}
-    if(seg)fine.set(segF);
-    runRVM();
-    if(mode==='group'){
-      rgbS=smallX.getImageData(0,0,SW,SH).data;
-      /* the pose model gets the full-size frame: on the half-size one it loses people at the edges and merges people standing close */
-      /* bodies barely move between two frames, so the pose model runs every other frame (the skeletons are kept in between) */
-      const runPose=pose&&((frameNo++&1)===0||!seg);
-      if(!seg)fine.fill(0);
-      if(runPose){const r=pose.detectForVideo(proc,ts),ms=r.segmentationMasks||[],lms=r.landmarks||[];
-        poses.length=0;for(let q=0;q<lms.length&&q<MAXP;q++)poses.push(lms[q]);
-        if(!seg)for(const m of ms){resample(m.getAsFloat32Array(),m.width,m.height,tmpM,SW,SH);for(let i=0;i<M;i++)if(tmpM[i]>fine[i])fine[i]=tmpM[i]}
-        if(r.close)r.close();else ms.forEach(m=>m.close&&m.close())}
-      if(face)faces();else faceBoxes.length=0;
-      buildPeople();
-    }else if(!seg&&pose){   /* "Take turns" without the segmenter: the pose outline is the person */
-      const r=pose.detectForVideo(small,ts),ms=r.segmentationMasks||[];
-      for(const m of ms){if(nDet>=MAXP)break;const dt=det[nDet];resample(m.getAsFloat32Array(),m.width,m.height,dt.m,SW,SH);dt.fx=-1;centroid(dt);if(dt.area>0.004)nDet++}
-      if(r.close)r.close();else ms.forEach(m=>m.close&&m.close());
-      fine.fill(0);for(let k=0;k<nDet;k++){const m=det[k].m;for(let i=0;i<M;i++)if(m[i]>fine[i])fine[i]=m[i]}
-    }
-    /* "who is a person" = the matte plus the segmenter's outline, so someone the matte misses still counts */
-    if(rvmOn()){if(!rvmS)rvmS=F32(M);resample(rvmA,RW,RH,rvmS,SW,SH);for(let i=0;i<M;i++)if(rvmS[i]>fine[i])fine[i]=rvmS[i]}
+    const split=mode==='group'||!seg;   /* finding separate people only matters in "All at once" */
+    if(pose&&split){const r=pose.detectForVideo(small,ts),ms=r.segmentationMasks||[];
+      for(const m of ms){if(nDet>=MAXP)break;const dt=det[nDet];resample(m.getAsFloat32Array(),m.width,m.height,dt.m,SW,SH);centroid(dt);if(dt.area>0.004)nDet++}
+      if(r.close)r.close();else ms.forEach(m=>m.close&&m.close())}
+    if(face&&split)faces();
+    if(!seg){fine.fill(0);for(let k=0;k<nDet;k++){const m=det[k].m;for(let i=0;i<M;i++)if(m[i]>fine[i])fine[i]=m[i]}}
   }catch(e){}
   return true;
 }
 
 /* ---------- faces: the most reliable way to count people standing side by side ----------
-   The face model looks at a small square, so the frame is checked in overlapping squares at two sizes to catch faces near and far. */
-const faceBoxes=[],farBoxes=[];let faceTick=0;
-/* run the face model on one square of the frame (sx, sy, size in full-size pixels) and add what it finds */
-function faceTile(sx,sy,sz,out){
-  tileX.fillStyle='#000';tileX.fillRect(0,0,TILE,TILE);   /* clear first: on an upright phone the camera fills only the middle, and the last square's face would show through */
-  tileX.drawImage(proc,sx,sy,sz,sz,0,0,TILE,TILE);
-  const r=face.detect(tile),k=sz/TILE;
-  for(const d of r.detections||[]){const b=d.boundingBox;if(!b)continue;
-    out.push({x:(sx+(b.originX+b.width/2)*k)/2,y:(sy+(b.originY+b.height/2)*k)/2,w:b.width*k/2,h:b.height*k/2,s:d.categories&&d.categories[0]?d.categories[0].score:1})}
-}
-function addFace(f){
-  const dup=faceBoxes.find(o=>Math.abs(o.x-f.x)<Math.max(o.w,f.w)*0.6&&Math.abs(o.y-f.y)<Math.max(o.h,f.h)*0.6);
-  if(!dup)faceBoxes.push(f);else if(f.s>dup.s)Object.assign(dup,f)}
-const nearBoxes=[];let frameNo=0;
+   The face model looks at a small square, so the frame is checked in three overlapping squares to catch faces further back. */
+const faceBoxes=[];
 function faces(){
-  /* faces barely move between frames, so the searches take turns: the big squares every other frame,
-     the finer search for people further back every sixth frame; the last results are kept in between */
-  const tick=faceTick++;
-  if((tick&1)===0){nearBoxes.length=0;for(const sx of[0,W-H])faceTile(sx,0,H,nearBoxes)}   /* two big overlapping squares cover the whole frame: people near the camera */
-  if(tick%6===1){farBoxes.length=0;const s=H/2,xs=[];for(let sx=0;sx<W-s;sx+=s*0.75)xs.push(sx);xs.push(W-s);
-    for(const sx of xs)faceTile(sx,s*0.3,s,farBoxes)}   /* one row across the middle height, where faces further back sit */
   faceBoxes.length=0;
-  for(const f of nearBoxes)addFace({...f});
-  for(const f of farBoxes)addFace({...f});
-  /* the face model also "finds" faces on hands, glasses and plates; a real face is covered in face skin, so keep only those */
-  if(haveSkin)for(let i=faceBoxes.length-1;i>=0;i--){const f=faceBoxes[i];let s=0,n=0;
-    for(let y=Math.max(0,(f.y-f.h*0.3)|0);y<Math.min(SH,f.y+f.h*0.3);y++)for(let x=Math.max(0,(f.x-f.w*0.3)|0);x<Math.min(SW,f.x+f.w*0.3);x++){s+=faceSkin[y*SW+x];n++}
-    if(!n||s/n<0.25)faceBoxes.splice(i,1)}
+  for(const sx of[0,(W-H)/2,W-H]){
+    tileX.fillStyle='#000';tileX.fillRect(0,0,TILE,TILE);   /* clear first: on an upright phone the camera fills only the middle, and the last square's face would show through */
+    tileX.drawImage(proc,sx,0,H,H,0,0,TILE,TILE);
+    const r=face.detect(tile),k=H/TILE/2;
+    for(const d of r.detections||[]){const b=d.boundingBox;if(!b)continue;
+      const f={x:(sx+(b.originX+b.width/2)*H/TILE)/2,y:(b.originY+b.height/2)*k,w:b.width*k,h:b.height*k,s:d.categories&&d.categories[0]?d.categories[0].score:1};
+      const dup=faceBoxes.find(o=>Math.abs(o.x-f.x)<o.w*0.6&&Math.abs(o.y-f.y)<o.h*0.6);
+      if(!dup)faceBoxes.push(f);else if(f.s>dup.s)Object.assign(dup,f)}}
+  /* a face inside a pose joins that person; a pose holding several faces is really several people, so the faces take over */
+  const nPose=nDet,host=faceBoxes.map(f=>{const fi=Math.min(SH-1,Math.max(0,f.y|0))*SW+Math.min(SW-1,Math.max(0,f.x|0));for(let k=0;k<nPose;k++)if(det[k].m[fi]>0.5)return k;return -1});
+  const drop=new Set(host.filter((h,i)=>h>=0&&host.indexOf(h)!==i));
+  faceBoxes.forEach((f,i)=>{
+    const h=host[i],own=h>=0&&!drop.has(h);
+    if(!own&&nDet>=det.length)return;
+    const d=own?det[h]:det[nDet++],m=d.m;if(!own)m.fill(0);
+    const top=f.y-f.h*0.8,neck=f.y+f.h*0.6,chest=f.y+f.h*2.6;
+    for(let y=Math.max(0,top|0);y<SH;y++)for(let x=Math.max(0,(f.x-f.w*1.8)|0);x<Math.min(SW,f.x+f.w*1.8);x++){
+      const dx=Math.abs(x-f.x),i=y*SW+x;
+      const core=(y<neck&&dx<f.w*0.6)||(y<chest&&dx<f.w*0.45);   /* face and the middle of the chest */
+      const v=core?1:dx<f.w*1.6?0.6:0;if(v>m[i])m[i]=v}
+    centroid(d)});
+  if(drop.size){let w=0;for(let k=0;k<nDet;k++)if(!(k<nPose&&drop.has(k))){const t=det[w];det[w]=det[k];det[k]=t;w++}nDet=w}
 }
 
-/* ---------- who is who: one person per face, with their body skeleton attached ----------
-   Each person becomes a "core" (their face plus the bones of their shoulders, arms, body and hips).
-   Cores never touch someone else's face, so two people standing close can't be read as one. */
-function lmPt(lm,i){const p=lm&&lm[i];if(!p||(p.visibility!=null&&p.visibility<0.5))return null;return[p.x*SW,p.y*SH]}
-function capsule(m,x1,y1,x2,y2,r){   /* paint a thick line (a bone) into a mask */
-  const x0=Math.max(0,Math.floor(Math.min(x1,x2)-r)),xe=Math.min(SW-1,Math.ceil(Math.max(x1,x2)+r));
-  const y0=Math.max(0,Math.floor(Math.min(y1,y2)-r)),ye=Math.min(SH-1,Math.ceil(Math.max(y1,y2)+r));
-  const dx=x2-x1,dy=y2-y1,L=dx*dx+dy*dy||1,r2=r*r;
-  for(let y=y0;y<=ye;y++)for(let x=x0;x<=xe;x++){let t=((x-x1)*dx+(y-y1)*dy)/L;t=t<0?0:t>1?1:t;const ex=x1+t*dx-x,ey=y1+t*dy-y;if(ex*ex+ey*ey<=r2)m[y*SW+x]=1}}
-function coreMask(m,f,lm){
-  m.fill(0);
-  if(f){capsule(m,f.x,f.y-f.h*0.15,f.x,f.y+f.h*0.25,f.w*0.42);
-    if(!lm)capsule(m,f.x,f.y+f.h*0.9,f.x,f.y+f.h*2.6,f.w*0.38)}   /* no skeleton: assume the body is under the face */
-  if(lm){const P=i=>lmPt(lm,i),ls=P(11),rs=P(12),lh=P(23),rh=P(24);
-    const sw=ls&&rs?Math.hypot(ls[0]-rs[0],ls[1]-rs[1]):(f?f.w*2:20),lr=Math.max(1.5,sw*0.12);
-    const bone=(a,b,r)=>{const A=P(a),B=P(b);if(A&&B)capsule(m,A[0],A[1],B[0],B[1],r)};
-    bone(11,12,lr);bone(11,13,lr);bone(13,15,lr*0.8);bone(12,14,lr);bone(14,16,lr*0.8);
-    bone(11,23,lr);bone(12,24,lr);bone(23,24,lr);bone(23,25,lr);bone(24,26,lr);
-    if(ls&&rs){const sm=[(ls[0]+rs[0])/2,(ls[1]+rs[1])/2],hm=lh&&rh?[(lh[0]+rh[0])/2,(lh[1]+rh[1])/2]:[sm[0],sm[1]+sw*1.2];
-      capsule(m,sm[0],sm[1],hm[0],hm[1],sw*0.28);
-      if(f)capsule(m,f.x,f.y,sm[0],sm[1],Math.max(1.5,f.w*0.25))}
-    else if(!f){const n=P(0);if(n)capsule(m,n[0],n[1],n[0],n[1]+10,4)}}
-  /* never claim the inside of somebody else's face */
-  for(const g of faceBoxes){if(g===f)continue;const rx=g.w*0.65,ry=g.h*0.85;
-    for(let y=Math.max(0,(g.y-ry)|0);y<Math.min(SH,g.y+ry);y++)for(let x=Math.max(0,(g.x-rx)|0);x<Math.min(SW,g.x+rx);x++)m[y*SW+x]=0}
-}
-function buildPeople(){
-  nDet=0;
-  const fb=faceBoxes,faceOf=poses.map(()=>-1),poseOf=fb.map(()=>-1);
-  /* a skeleton belongs to the face its nose (or eyes) sits in */
-  poses.forEach((lm,q)=>{let n=lmPt(lm,0);if(!n){const a=lmPt(lm,2),b=lmPt(lm,5);if(a&&b)n=[(a[0]+b[0])/2,(a[1]+b[1])/2]}if(!n)return;
-    let best=-1,bd=1e9;fb.forEach((f,i)=>{if(poseOf[i]>=0)return;const d=Math.hypot(n[0]-f.x,n[1]-f.y);if(d<f.w*1.1&&d<bd){bd=d;best=i}});
-    if(best>=0){poseOf[best]=q;faceOf[q]=best}});
-  const list=fb.map((f,i)=>({f,lm:poseOf[i]>=0?poses[poseOf[i]]:null}));
-  /* a skeleton with no face of its own: a person facing away, unless its head is right next to a face (then it is that person, seen twice) */
-  poses.forEach((lm,q)=>{if(faceOf[q]>=0)return;const n=lmPt(lm,0)||lmPt(lm,11);
-    if(n&&fb.some(f=>Math.abs(n[0]-f.x)<f.w*1.8&&Math.abs(n[1]-f.y)<f.h*2.2))return;list.push({f:null,lm})});
-  for(const p of list){if(nDet>=det.length)break;const d=det[nDet++];d.fx=p.f?p.f.x:-1;d.fy=p.f?p.f.y:-1;coreMask(d.m,p.f,p.lm);centroid(d)}
-}
-
-/* ---------- find people the models missed ----------
-   Any separate silhouette in the outline with nobody in it becomes its own person. */
+/* ---------- find people the pose model missed ----------
+   Any separate silhouette in the outline that no pose covers becomes its own person. */
 function orphans(){
-  label.fill(0);let id=0;const minA=M*0.015,need=mode==='group'?0.02:0.25;
+  label.fill(0);let id=0;const minA=M*0.015;
   for(let s0=0;s0<M;s0++){if(label[s0]||fineAcc[s0]<0.5)continue;id++;let sp=0,area=0,cov=0;stack[sp++]=s0;label[s0]=id;
     while(sp){const i=stack[--sp];area++;
       for(let k=0;k<nDet;k++)if(det[k].m[i]>0.5){cov++;break}
@@ -867,75 +725,45 @@ function orphans(){
       if(x<SW-1&&!label[i+1]&&fineAcc[i+1]>=0.5){label[i+1]=id;stack[sp++]=i+1}
       if(i>=SW&&!label[i-SW]&&fineAcc[i-SW]>=0.5){label[i-SW]=id;stack[sp++]=i-SW}
       if(i<M-SW&&!label[i+SW]&&fineAcc[i+SW]>=0.5){label[i+SW]=id;stack[sp++]=i+SW}}
-    if(area>=minA&&cov<area*need&&nDet<det.length){const dt=det[nDet++];dt.fx=dt.fy=-1;for(let i=0;i<M;i++)dt.m[i]=label[i]===id?1:0;centroid(dt)}}
+    if(area>=minA&&cov<area*0.25&&nDet<det.length){const dt=det[nDet++];for(let i=0;i<M;i++)dt.m[i]=label[i]===id?1:0;centroid(dt)}}
 }
 
 /* ---------- keep each person's identity from frame to frame ---------- */
 const HOLD=8,CONFIRM=3;
 function trackPeople(){
   const pairs=[];
-  /* match by face when both sides have one (faces barely move between frames); otherwise by the middle of the body */
-  for(const t of tracks)for(let j=0;j<nDet;j++){const d=det[j],byFace=t.fx>=0&&d.fx>=0;
-    const c=byFace?Math.abs(t.fx-d.fx)+0.5*Math.abs(t.fy-d.fy):Math.abs(t.x-d.x)+0.5*Math.abs(t.y-d.y)+SW*0.02;
-    if(c<(byFace?SW*0.18:SW*0.25))pairs.push([c,t,j])}
+  for(const t of tracks)for(let j=0;j<nDet;j++){const d=det[j],c=Math.abs(t.x-d.x)+0.5*Math.abs(t.y-d.y);if(c<SW*0.3)pairs.push([c,t,j])}
   pairs.sort((a,b)=>a[0]-b[0]);const usedT=new Set(),usedD=new Set();
-  const adopt=(t,d)=>{t.m.set(d.m);t.x=t.age?t.x*0.4+d.x*0.6:d.x;t.y=t.age?t.y*0.4+d.y*0.6:d.y;
-    if(d.fx>=0){t.fx=t.fx>=0?t.fx*0.3+d.fx*0.7:d.fx;t.fy=t.fy>=0?t.fy*0.3+d.fy*0.7:d.fy;t.faceSeen=0}else if(++t.faceSeen>HOLD)t.fx=t.fy=-1;
-    t.area=d.area;t.age++;t.missed=0;if(t.age>=(d.fx>=0?2:CONFIRM))t.on=true};
+  const adopt=(t,d)=>{t.m.set(d.m);t.x=t.age?t.x*0.4+d.x*0.6:d.x;t.y=t.age?t.y*0.4+d.y*0.6:d.y;t.area=d.area;t.age++;t.missed=0;if(t.age>=CONFIRM)t.on=true};
   for(const [,t,j] of pairs){if(usedT.has(t)||usedD.has(j))continue;usedT.add(t);usedD.add(j);adopt(t,det[j])}
   for(const t of tracks)if(!usedT.has(t))t.missed++;
-  for(let j=0;j<nDet;j++)if(!usedD.has(j)){const t={id:nextId++,m:F32(M),own:F32(M),b:F32(M),age:0,missed:0,on:false,x:0,y:0,area:0,fx:-1,fy:-1,faceSeen:0};adopt(t,det[j]);tracks.push(t)}
+  for(let j=0;j<nDet;j++)if(!usedD.has(j)){const t={id:nextId++,m:F32(M),own:F32(M),b:F32(M),age:0,missed:0,on:false,x:0,y:0,area:0};adopt(t,det[j]);tracks.push(t)}
   tracks=tracks.filter(t=>t.missed<=HOLD);   /* a person who blinks out for a few frames keeps their layer */
-  /* keep the most certain people: a face and a steady history count for more than a big blob */
-  const score=t=>t.area+(t.fx>=0?0.08:0)+Math.min(t.age,30)*0.002;
-  people=tracks.filter(t=>t.on).sort((a,b)=>score(b)-score(a)).slice(0,MAXP).sort((a,b)=>a.x-b.x);
+  people=tracks.filter(t=>t.on).sort((a,b)=>b.area-a.area).slice(0,MAXP).sort((a,b)=>a.x-b.x);
 }
 
 /* ---------- give every outline pixel to one person ----------
-   Each person's core grows outward through the outline. Crossing a strong change in color is expensive,
-   so the line between two people lands on the real edge between them (hair against hair, jacket against shirt)
-   instead of a straight cut halfway between them. */
-const dist=new Int32Array(M),EDGE=40,QS=EDGE+2,qBuckets=[];for(let i=0;i<QS;i++)qBuckets.push([]);
-let ownTick=0,ownKey='';
+   Each person's face and body are seeds that grow along the outline, so an outstretched arm stays with the body it is attached to. */
 function ownership(){
   const k=people.length;if(!k)return;
-  /* the split is worked out every other frame (and right away whenever the line-up changes); colors still blend every frame */
-  const key=people.map(t=>t.id).join(','),redo=key!==ownKey||(ownTick++&1)===0;ownKey=key;
   if(k===1)people[0].b.fill(1);
-  else if(redo){
-    const IN=0.3,rgb=rgbS;owner.fill(-1);dist.fill(0x3fffffff);let pending=0;
-    for(let i=0;i<M;i++){if(fineAcc[i]<IN)continue;let o=-1,c=0;for(let p=0;p<k;p++)if(people[p].m[i]>0.5){c++;o=p}
-      if(c===1){owner[i]=o;dist[i]=0;qBuckets[0].push(i);pending++}}   /* a pixel claimed by two cores is left to the growth */
-    const step=(i,j)=>{if(fineAcc[j]<IN)return;let df;
-      if(rgb){const a=i*4,b=j*4;df=(Math.abs(rgb[a]-rgb[b])+Math.abs(rgb[a+1]-rgb[b+1])+Math.abs(rgb[a+2]-rgb[b+2]))/765}else df=Math.abs(lumS[i]-lumS[j]);
-      const nd=dist[i]+1+((Math.min(1,df*3)*EDGE)|0);
-      if(nd<dist[j]){dist[j]=nd;owner[j]=owner[i];qBuckets[nd%QS].push(j);pending++}};
-    for(let cur=0;pending>0;cur++){const bk=qBuckets[cur%QS];
-      while(bk.length){const i=bk.pop();pending--;if(dist[i]!==cur)continue;const x=i%SW;
-        if(x>0)step(i,i-1);if(x<SW-1)step(i,i+1);if(i>=SW)step(i,i-SW);if(i<M-SW)step(i,i+SW)}}
-    /* anything the growth could not reach goes to the nearest person, measured from their face (or body middle) */
-    const ax=people.map(t=>t.fx>=0?t.fx:t.x),ay=people.map(t=>t.fx>=0?t.fy:t.y);
-    for(let i=0;i<M;i++){let o=owner[i];if(o<0){const x=i%SW,y=(i/SW)|0;let bd=1e9;o=0;for(let p=0;p<k;p++){const dd=Math.abs(ax[p]-x)+0.35*Math.abs(ay[p]-y);if(dd<bd){bd=dd;o=p}}}
-      for(let p=0;p<k;p++)people[p].b[i]=p===o?1:0}
+  else{
+    owner.fill(-1);let qh=0,qt=0;const IN=0.3;
+    for(let i=0;i<M;i++){if(fineAcc[i]<IN)continue;let best=-1,bv=0.7;for(let p=0;p<k;p++){const v=people[p].m[i];if(v>bv){bv=v;best=p}}if(best>=0){owner[i]=best;stack[qt++]=i}}
+    while(qh<qt){const i=stack[qh++],o=owner[i],x=i%SW;
+      if(x>0&&owner[i-1]<0&&fineAcc[i-1]>=IN){owner[i-1]=o;stack[qt++]=i-1}
+      if(x<SW-1&&owner[i+1]<0&&fineAcc[i+1]>=IN){owner[i+1]=o;stack[qt++]=i+1}
+      if(i>=SW&&owner[i-SW]<0&&fineAcc[i-SW]>=IN){owner[i-SW]=o;stack[qt++]=i-SW}
+      if(i<M-SW&&owner[i+SW]<0&&fineAcc[i+SW]>=IN){owner[i+SW]=o;stack[qt++]=i+SW}}
+    const near=new Uint8Array(SW);for(let x=0;x<SW;x++){let best=0;for(let p=1;p<k;p++)if(Math.abs(people[p].x-x)<Math.abs(people[best].x-x))best=p;near[x]=best}
+    for(let i=0;i<M;i++){const o=owner[i]<0?near[i%SW]:owner[i];for(let p=0;p<k;p++)people[p].b[i]=p===o?1:0}
     for(const t of people)box(t.b,SW,SH,1,tmpM);
   }
   for(const t of people)follow(t.own,t.b,M);
 }
 
 /* ---------- full-size edges that snap to the real photo (guided filter) ---------- */
-let segRan=true;   /* set when the segmenter produced a new outline this frame */
 function edges(){
-  if(!rvmOn()){segEdges();return}
-  /* with matting, edges come straight from the matte at full size: soft where hair is see-through, crisp elsewhere.
-     The matte tends to focus on the main person and can drop someone further back, or a pale shirt against a pale wall,
-     so it is combined with the solid inside of the segmenter's outline (not its soft halo, which would bring back the haze).
-     The segmenter part is only rebuilt when the segmenter has run again. */
-  if(!allR){allR=F32(N);allSeg=F32(N);segRan=true}
-  if(segRan){segEdges();for(let i=0;i<N;i++){const v=(all[i]-0.75)/0.2;allSeg[i]=v<0?0:v>1?1:v}segRan=false}
-  resample(rvmA,RW,RH,allR,W,H);
-  for(let i=0;i<N;i++){let v=(allR[i]-0.04)/0.92;v=v<0?0:v>1?1:v;const s=allSeg[i];all[i]=v>s?v:s}
-}
-function segEdges(){
   if(T.edgeSnap<=0)up(fineAcc,all);
   else{const r=4,eps=Math.pow(10,-1-3*T.edgeSnap);
     gI.set(lumS);box(gI,SW,SH,r,tmpM);gP.set(fineAcc);box(gP,SW,SH,r,tmpM);
@@ -951,8 +779,7 @@ function process(){
   let s=0;for(let i=0;i<M;i+=7)s+=fineAcc[i];fineArea=s*7/M;
   if(seg)orphans();
   trackPeople();edges();
-  if(mode==='group'){ownership();people.forEach((t,p)=>{up(t.own,person[p]);const q=person[p];
-    for(let i=0;i<N;i++)q[i]*=all[i]})}
+  if(mode==='group'){ownership();people.forEach((t,p)=>{up(t.own,person[p]);const q=person[p];for(let i=0;i<N;i++)q[i]*=all[i]})}
   count=mode==='group'?people.length:Math.max(people.length,fineArea>0.02?1:0);
 }
 
