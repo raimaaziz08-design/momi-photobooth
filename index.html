@@ -296,7 +296,7 @@ button:enabled:focus-visible{outline:4px solid var(--aqua);outline-offset:3px}
   <!-- 08 Add stickers -->
   <section class="scr" id="s-stickers">
     <p class="abs pill k" id="stPill" style="left:40px;top:36px">Last step · Add movie stickers</p>
-    <p class="abs" id="stHelp" style="left:380px;top:44px;font-weight:700;font-size:18px">Drag stickers onto your photo. Drag the corner dot (or pinch) to resize and turn.</p>
+    <p class="abs" id="stHelp" style="left:380px;top:44px;font-weight:700;font-size:18px">Tap a sticker to add it, then drag it into place. Drag the corner dot to resize and turn.</p>
     <div class="off tilt a" style="left:26px;top:88px;width:800px;height:627px"></div>
     <div class="off r" style="left:58px;top:118px;width:800px;height:627px"></div>
     <div class="frame" id="photo"><canvas id="ed" width="1148" height="900" aria-label="Your photo with stickers"></canvas></div>
@@ -1200,7 +1200,7 @@ function setStep(s){edStep=s;sel=-1;drag=resize=pinch=layerDrag=null;$('tray').d
   $('trayTitle').textContent=lay?'Layers':'Stickers';
   $('toLayers').classList.toggle('on',!lay&&two);
   $('stPill').textContent=two?(lay?'Step 1 of 2 · Arrange your layers':'Step 2 of 2 · Add movie stickers'):'Last step · Add movie stickers';
-  $('stHelp').textContent=lay?'Drag a person to move their layer. Use Size and Opacity to change it.':'Drag stickers onto your photo. Drag the corner dot (or pinch) to resize and turn.';
+  $('stHelp').textContent=lay?'Drag a person to move their layer. Use Size and Opacity to change it.':'Tap a sticker to add it, then drag it into place. Drag the corner dot to resize and turn.';
   activeLayer=lay?Math.max(0,Math.min(activeLayer,layers.length-1)):-1;
   buildLayerChips();drawEditor()}
 $('toStickers').onclick=()=>setStep('stickers');
